@@ -331,14 +331,19 @@ class BF12CSRWeight:
 
 
 @torch.no_grad()
-def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
+def pack_bf12_csr_weight(
+    weight: torch.Tensor,
+    *,
+    exp_lut: Sequence[int] | torch.Tensor | None = None,
+) -> BF12CSRWeight:
     """Losslessly pack a contiguous ``[N, K]`` BF16 weight into BF12 + CSR format.
 
     Streams in ``BF12_TILE_N``-aligned row chunks so peak temporary storage stays
     bounded regardless of matrix size on both CPU and CUDA. Preserves every
     16-bit BF16 pattern bit-for-bit on round-trip through
     :func:`unpack_bf12_csr_weight`, including ``+0.0``, ``-0.0``, subnormals,
-    normals, infinities, and NaN payloads.
+    normals, infinities, and NaN payloads. When ``exp_lut`` is supplied, all
+    shards can pack against a single shared 16-entry exponent table.
     """
     if not isinstance(weight, torch.Tensor):
         raise TypeError("weight must be a torch.Tensor")
@@ -353,27 +358,32 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
     device = weight.device
     chunk_rows = _pack_chunk_rows(n, k)
 
-    # Pass 1: accumulate exact exponent histogram over row chunks.
-    # Code 15 with sm == 0 always decodes to +0.0 (exp_lut[15] == 0), so +0.0
-    # never needs a LUT slot or a CSR entry. Non-+0.0 exponent-0 values
-    # (-0.0 and subnormals) remain counted at exponent 0.
-    counts = torch.zeros(256, dtype=torch.int64, device=device)
-    pos_zero_count = torch.zeros((), dtype=torch.int64, device=device)
-    for row_start in range(0, n, chunk_rows):
-        row_end = min(row_start + chunk_rows, n)
-        u16_chunk = weight[row_start:row_end].view(torch.uint16).to(torch.int32)
-        pos_zero_count += (u16_chunk == 0).sum()
-        u16_chunk.bitwise_right_shift_(7).bitwise_and_(0xFF)
-        counts += torch.bincount(u16_chunk.reshape(-1), minlength=256)
-        del u16_chunk
+    if exp_lut is not None:
+        normalized_lut = _normalize_exp_lut(exp_lut)
+        lut = torch.tensor(normalized_lut, dtype=torch.uint8, device=device)
+        top15 = lut[:15]
+    else:
+        # Pass 1: accumulate exact exponent histogram over row chunks.
+        # Code 15 with sm == 0 always decodes to +0.0 (exp_lut[15] == 0), so +0.0
+        # never needs a LUT slot or a CSR entry. Non-+0.0 exponent-0 values
+        # (-0.0 and subnormals) remain counted at exponent 0.
+        counts = torch.zeros(256, dtype=torch.int64, device=device)
+        pos_zero_count = torch.zeros((), dtype=torch.int64, device=device)
+        for row_start in range(0, n, chunk_rows):
+            row_end = min(row_start + chunk_rows, n)
+            u16_chunk = weight[row_start:row_end].view(torch.uint16).to(torch.int32)
+            pos_zero_count += (u16_chunk == 0).sum()
+            u16_chunk.bitwise_right_shift_(7).bitwise_and_(0xFF)
+            counts += torch.bincount(u16_chunk.reshape(-1), minlength=256)
+            del u16_chunk
 
-    counts[0] = counts[0] - pos_zero_count
-    _, top_idx = torch.sort(counts, descending=True, stable=True)
-    top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
+        counts[0] = counts[0] - pos_zero_count
+        _, top_idx = torch.sort(counts, descending=True, stable=True)
+        top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
 
-    lut = torch.zeros(BF12_LUT_SIZE, dtype=torch.uint8, device=device)
-    lut[:15] = top15
-    lut[BF12_OUTLIER_CODE] = 0
+        lut = torch.zeros(BF12_LUT_SIZE, dtype=torch.uint8, device=device)
+        lut[:15] = top15
+        lut[BF12_OUTLIER_CODE] = 0
 
     inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
     inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
