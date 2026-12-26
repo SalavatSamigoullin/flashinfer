@@ -36,7 +36,9 @@ def _gather_records(
     address = (base + slot.to(tl.uint64) * RECORD_BYTES + offset).to(
         tl.pointer_type(tl.uint8)
     )
-    data = tl.load(address, mask=valid & (offset < RECORD_BYTES), other=0)
+    data = tl.load(
+        address, mask=valid & (offset < RECORD_BYTES), other=0, cache_modifier=".cv"
+    )
     tl.store(
         out + record.to(tl.int64) * RECORD_BYTES + offset,
         data,
@@ -86,6 +88,7 @@ def _gather_records_words(
             addr[:, None] + column[None, :],
             mask=valid[:, None] & col_valid[None, :],
             other=0,
+            cache_modifier=".cv",
         )
         tl.store(
             out + record[:, None] * WORDS + column[None, :],
@@ -128,7 +131,7 @@ def _gather_records_words_chunked(
     dst_base = out + record * WORDS
     col = split * CHUNK + tl.arange(0, CHUNK)
     col_mask = col < WORDS
-    data = tl.load(src_base + col, mask=valid & col_mask, other=0)
+    data = tl.load(src_base + col, mask=valid & col_mask, other=0, cache_modifier=".cv")
     tl.store(dst_base + col, data, mask=col_mask)
 
 
@@ -184,6 +187,7 @@ def _stage_interleaved(
                     addr[:, None] + column[None, :],
                     ((base != 0) & live)[:, None] & col_mask[None, :],
                     other=0,
+                    cache_modifier=".cv",
                 )
                 tl.store(
                     Out + token[:, None] * WORDS + column[None, :],
@@ -208,6 +212,7 @@ def _stage_interleaved(
                     addr[:, None] + column[None, :],
                     ((base != 0) & live)[:, None] & col_mask[None, :],
                     other=0,
+                    cache_modifier=".cv",
                 )
                 tl.store(
                     Out + row[:, None] * WORDS + column[None, :],
