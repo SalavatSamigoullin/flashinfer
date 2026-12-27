@@ -71,6 +71,8 @@ def _fused_rope_nvfp4_kv_write_fake(
     eps: float,
     mscale: float,
 ) -> None:
+    if isinstance(plan_handle, torch.SymInt):
+        return None
     from ._impl import _validate_fake_operands
 
     plan = plan_from_handle(plan_handle)

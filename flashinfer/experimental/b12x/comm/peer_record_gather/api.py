@@ -99,6 +99,8 @@ def _gather(
 
 @_gather.register_fake
 def _fake(handle, peer_bases, owners, slots, counts, out):
+    if isinstance(handle, torch.SymInt):
+        return None
     query, device = _resolve_fake_plan(
         handle, "comm.peer_record_gather", out.device, PeerRecordGatherQuery
     )
@@ -173,6 +175,8 @@ def _stage_interleaved_records(
 
 @_stage_interleaved_records.register_fake
 def _fake_stage(handle, peer_bases, table, end, tokens, slots, counts, out, first):
+    if isinstance(handle, torch.SymInt):
+        return None
     query, device = _resolve_fake_plan(
         handle, "comm.interleaved_record_stage", out.device, InterleavedStageQuery
     )

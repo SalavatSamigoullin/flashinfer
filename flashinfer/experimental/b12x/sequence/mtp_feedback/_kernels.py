@@ -282,6 +282,8 @@ def _mtp_feedback_fake(
     eps: float,
     plan_handle: int,
 ) -> None:
+    if isinstance(plan_handle, torch.SymInt):
+        return None
     plan = plan_from_handle(int(plan_handle))
     if not isinstance(plan, Plan):
         raise TypeError(

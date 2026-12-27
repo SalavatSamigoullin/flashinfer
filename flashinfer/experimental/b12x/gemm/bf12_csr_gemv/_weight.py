@@ -311,10 +311,10 @@ def _validate_csr_contents(
     return out_rows, out_cols
 
 
-_VALIDATED_CSR_LOCK = threading.Lock()
+_VALIDATED_CSR_LOCK = threading.RLock()
 _VALIDATED_CSR_CACHE: dict[
-    tuple[int, int, int],
-    tuple[weakref.ref, weakref.ref, weakref.ref, tuple[object, ...]],
+    tuple[object, ...],
+    tuple[object, ...],
 ] = {}
 
 
@@ -748,14 +748,61 @@ def _validation_stream_context(
     return _stream_context_from_int(device, raw_int)
 
 
+def _csr_addr_key(
+    packed_dense: torch.Tensor,
+    csr_row_ptr: torch.Tensor,
+    csr_col_val: torch.Tensor,
+    n: int,
+    k: int,
+) -> tuple[object, ...] | None:
+    if (
+        not isinstance(packed_dense, torch.Tensor)
+        or not isinstance(csr_row_ptr, torch.Tensor)
+        or not isinstance(csr_col_val, torch.Tensor)
+        or packed_dense.device.type != "cuda"
+        or is_fake(packed_dense)
+    ):
+        return None
+    return (
+        packed_dense.device,
+        int(packed_dense.data_ptr()),
+        tuple(packed_dense.shape),
+        int(csr_row_ptr.data_ptr()),
+        tuple(csr_row_ptr.shape),
+        int(csr_col_val.data_ptr()),
+        tuple(csr_col_val.shape),
+        int(n),
+        int(k),
+    )
+
+
 def _evict_csr_validated(
     packed_dense: torch.Tensor,
     csr_row_ptr: torch.Tensor,
     csr_col_val: torch.Tensor,
 ) -> None:
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    if (
+        not isinstance(packed_dense, torch.Tensor)
+        or not isinstance(csr_row_ptr, torch.Tensor)
+        or not isinstance(csr_col_val, torch.Tensor)
+        or packed_dense.device.type != "cuda"
+        or is_fake(packed_dense)
+    ):
+        return
+    ptrs = (
+        packed_dense.device,
+        int(packed_dense.data_ptr()),
+        int(csr_row_ptr.data_ptr()),
+        int(csr_col_val.data_ptr()),
+    )
     with _VALIDATED_CSR_LOCK:
-        _VALIDATED_CSR_CACHE.pop(key, None)
+        stale = [
+            key
+            for key in _VALIDATED_CSR_CACHE
+            if (key[0], key[1], key[3], key[5]) == ptrs
+        ]
+        for key in stale:
+            _VALIDATED_CSR_CACHE.pop(key, None)
 
 
 def _is_csr_cached_valid(
@@ -766,20 +813,51 @@ def _is_csr_cached_valid(
     k: int,
 ) -> bool:
     fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    key = _csr_addr_key(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if fp is None or key is None:
         return False
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
     with _VALIDATED_CSR_LOCK:
         entry = _VALIDATED_CSR_CACHE.get(key)
     if entry is None:
         return False
-    w_pd, w_rp, w_cv, cached_fp = entry
-    return (
-        w_pd() is packed_dense
-        and w_rp() is csr_row_ptr
-        and w_cv() is csr_col_val
-        and cached_fp == fp
-    )
+    (
+        w_pd_t,
+        w_rp_t,
+        w_cv_t,
+        w_pd_s,
+        w_rp_s,
+        w_cv_s,
+        orig_sptrs,
+        orig_vers,
+    ) = entry
+    s_pd, s_rp, s_cv = w_pd_s(), w_rp_s(), w_cv_s()
+    if s_pd is None or s_rp is None or s_cv is None:
+        return False
+    if (
+        int(s_pd.data_ptr()),
+        int(s_rp.data_ptr()),
+        int(s_cv.data_ptr()),
+    ) != orig_sptrs:
+        return False
+    for w_t, inc, orig_sptr, orig_ver in (
+        (w_pd_t, packed_dense, orig_sptrs[0], orig_vers[0]),
+        (w_rp_t, csr_row_ptr, orig_sptrs[1], orig_vers[1]),
+        (w_cv_t, csr_col_val, orig_sptrs[2], orig_vers[2]),
+    ):
+        orig_t = w_t()
+        if orig_t is not None:
+            if int(orig_t._version) != orig_ver:
+                return False
+            inc_ver = int(inc._version)
+            if inc_ver != orig_ver and inc_ver > 1:
+                return False
+        else:
+            if (
+                int(inc.untyped_storage().data_ptr()) == orig_sptr
+                and int(inc._version) != orig_ver
+            ):
+                return False
+    return True
 
 
 def _record_validated_csr(
@@ -790,20 +868,39 @@ def _record_validated_csr(
     k: int,
 ) -> None:
     fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    key = _csr_addr_key(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if fp is None or key is None:
         return
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
-
-    def _evict(_ref, k_evict=key):
-        with _VALIDATED_CSR_LOCK:
-            _VALIDATED_CSR_CACHE.pop(k_evict, None)
-
-    entry = (
-        weakref.ref(packed_dense, _evict),
-        weakref.ref(csr_row_ptr, _evict),
-        weakref.ref(csr_col_val, _evict),
-        fp,
+    if _is_csr_cached_valid(packed_dense, csr_row_ptr, csr_col_val, n, k):
+        return
+    orig_sptrs = (
+        int(packed_dense.untyped_storage().data_ptr()),
+        int(csr_row_ptr.untyped_storage().data_ptr()),
+        int(csr_col_val.untyped_storage().data_ptr()),
     )
+    orig_vers = (
+        int(packed_dense._version),
+        int(csr_row_ptr._version),
+        int(csr_col_val._version),
+    )
+    entry_box: list[tuple[object, ...]] = []
+
+    def _evict(_ref, k_evict=key, box=entry_box):
+        with _VALIDATED_CSR_LOCK:
+            if box and _VALIDATED_CSR_CACHE.get(k_evict) is box[0]:
+                _VALIDATED_CSR_CACHE.pop(k_evict, None)
+
+    entry: tuple[object, ...] = (
+        weakref.ref(packed_dense),
+        weakref.ref(csr_row_ptr),
+        weakref.ref(csr_col_val),
+        weakref.ref(packed_dense.untyped_storage(), _evict),
+        weakref.ref(csr_row_ptr.untyped_storage(), _evict),
+        weakref.ref(csr_col_val.untyped_storage(), _evict),
+        orig_sptrs,
+        orig_vers,
+    )
+    entry_box.append(entry)
     with _VALIDATED_CSR_LOCK:
         _VALIDATED_CSR_CACHE[key] = entry
 

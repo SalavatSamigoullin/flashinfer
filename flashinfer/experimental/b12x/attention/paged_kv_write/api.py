@@ -207,6 +207,8 @@ def _write_fake(
     v_scale: torch.Tensor | None,
     dummy_scale: torch.Tensor | None,
 ) -> None:
+    if isinstance(plan_handle, torch.SymInt):
+        return None
     from ._preparation import validate_static_operands
 
     plan, device, has_fallback_dummy, fallback_dummy_requires_grad = _resolve_fake_plan(
@@ -267,6 +269,8 @@ def _write_scaled_fake(
     v_scales: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
+    if isinstance(plan_handle, torch.SymInt):
+        return None
     from ._preparation import validate_static_operands
 
     plan, device, _, _ = _resolve_fake_plan(plan_handle, scaled=True)

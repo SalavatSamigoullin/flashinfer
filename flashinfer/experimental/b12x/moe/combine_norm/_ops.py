@@ -86,6 +86,8 @@ def _fused_moe_combine_residual_norm_fake(
     norm_weight: torch.Tensor | None,
     eps: float,
 ) -> None:
+    if isinstance(plan_handle, torch.SymInt):
+        return None
     plan, device = _resolve_fake_plan(plan_handle)
     validate_prepared_operands(
         plan.query,
