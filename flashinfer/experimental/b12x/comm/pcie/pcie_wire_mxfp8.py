@@ -780,13 +780,21 @@ class PCIeWireMxfp8RSAG:
         call = state.query.call
         rows = int(inp.shape[0])
         blocks = int(call["blocks"])
+        write_scale_rows = bool(call["write_scale_rows"])
+        write_scale_mma = bool(call["write_scale_mma"])
+        if out_values is None:
+            raise ValueError("prepared plan requires preallocated out_values")
+        if write_scale_rows and out_scale_rows is None:
+            raise ValueError("prepared plan requires preallocated out_scale_rows")
+        if write_scale_mma and out_scale_mma is None:
+            raise ValueError("prepared plan requires preallocated out_scale_mma")
         self._validate_prepared_state(
             state,
             rows=rows,
             has_residual=residual is not None,
             write_residual_out=residual_out is not None,
-            write_scale_rows=bool(call["write_scale_rows"]),
-            write_scale_mma=bool(call["write_scale_mma"]),
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
             zero_centered=bool(call["zero_centered"]),
             release_dependents=bool(call["release_dependents"]),
             blocks=blocks,
@@ -800,8 +808,8 @@ class PCIeWireMxfp8RSAG:
             out_scale_rows=out_scale_rows,
             out_scale_mma=out_scale_mma,
             residual_out=residual_out,
-            write_scale_rows=bool(call["write_scale_rows"]),
-            write_scale_mma=bool(call["write_scale_mma"]),
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
             zero_centered=bool(call["zero_centered"]),
             grid_x=blocks,
             release_dependents=bool(call["release_dependents"]),
@@ -1091,9 +1099,19 @@ class PCIeWireMxfp8RSAG:
             for name_b, tensor_b in writable_outputs[idx + 1 :]:
                 _require_disjoint(tensor_a, tensor_b, source_name=name_b)
 
-        blocks = self._resolve_blocks(shard_rows, grid_x=grid_x)
+        state = None
+        effective_grid_x = grid_x
         if plan is not None:
             state = require_prepared(plan, "comm.pcie", self.device)
+            state.require_runtime(self)
+            if state.query.surface != "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+                raise ValueError(
+                    f"expected WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag plan, got {state.query.surface!r}"
+                )
+            if effective_grid_x is None:
+                effective_grid_x = int(state.query.call["blocks"])
+        blocks = self._resolve_blocks(shard_rows, grid_x=effective_grid_x)
+        if state is not None:
             self._validate_prepared_state(
                 state,
                 rows=rows,

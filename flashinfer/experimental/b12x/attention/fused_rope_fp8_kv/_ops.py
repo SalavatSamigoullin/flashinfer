@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import torch
 
-from b12x.preparation.types import Plan, plan_from_handle, require_prepared
+from b12x.preparation.types import (
+    plan_from_handle,
+    require_prepared,
+    validate_fake_plan_handle,
+)
 
 from ._tuning import COMPONENT_ID
 
@@ -85,11 +89,8 @@ def _fused_rope_fp8_kv_write_fake(
     eps: float,
     weight_offset: float,
 ) -> None:
-    if isinstance(plan_handle, int):
-        plan = plan_from_handle(plan_handle)
-        if not isinstance(plan, Plan) or plan.component_id != COMPONENT_ID:
-            raise ValueError(
-                "fused_rope_fp8_kv_write requires an attention.fused_rope_fp8_kv Plan"
-            )
-        if plan._prepared is not None and plan._prepared.closed:
-            raise RuntimeError("fused_rope_fp8_kv plan has been closed")
+    validate_fake_plan_handle(
+        plan_handle,
+        COMPONENT_ID,
+        op_name="fused_rope_fp8_kv_write",
+    )

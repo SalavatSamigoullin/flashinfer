@@ -6,21 +6,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 
 import torch
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.pdl import parse_pdl_env, sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import resolve_sm120_consumer_pdl
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
     Plan,
     make_fixed_contract,
 )
-from b12x.preparation.types import plan_from_handle, require_prepared
+from b12x.preparation.types import (
+    plan_from_handle,
+    require_prepared,
+    validate_fake_plan_handle,
+)
 
 from ._fused_gated_rmsnorm_nvfp4 import (
     FUSED_GATED_RMSNORM_NVFP4_MAX_M,
@@ -33,15 +36,14 @@ from ._fused_gated_rmsnorm_nvfp4 import (
 FUSED_GATED_RMSNORM_NVFP4_COMPONENT = "quantization.nvfp4_fused_gated_rmsnorm"
 
 
-def _resolve_pdl(device: torch.device, use_pdl: bool | None) -> bool:
-    if use_pdl is not None:
-        return _require_pdl_bool(use_pdl)
-    if torch.cuda.is_available() and device.type == "cuda":
-        return sm120_consumer_pdl_enabled(device, default=True)
-    global_override = parse_pdl_env(os.environ.get("B12X_SM120_CONSUMER_PDL"))
-    if global_override is not None:
-        return global_override
-    return True
+def _coerce_float_arg(name: str, value: float) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a real number, not bool")
+    if isinstance(value, torch.SymFloat):
+        return value
+    if isinstance(value, torch.SymInt):
+        return torch.sym_float(value)
+    return float(value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -244,18 +246,11 @@ def _fused_gated_rmsnorm_nvfp4_fake(
     eps: float,
     weight_offset: float,
 ) -> None:
-    if isinstance(plan_handle, int):
-        plan = plan_from_handle(plan_handle)
-        if (
-            not isinstance(plan, Plan)
-            or plan.component_id != FUSED_GATED_RMSNORM_NVFP4_COMPONENT
-        ):
-            raise ValueError(
-                "fused_gated_rmsnorm_nvfp4 requires a "
-                "quantization.nvfp4_fused_gated_rmsnorm Plan"
-            )
-        if plan._prepared is not None and plan._prepared.closed:
-            raise RuntimeError("fused_gated_rmsnorm_nvfp4 plan has been closed")
+    validate_fake_plan_handle(
+        plan_handle,
+        FUSED_GATED_RMSNORM_NVFP4_COMPONENT,
+        op_name="fused_gated_rmsnorm_nvfp4",
+    )
 
 
 def plan_fused_gated_rmsnorm(
@@ -282,7 +277,7 @@ def plan_fused_gated_rmsnorm(
     device = torch.device(caps.device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    resolved_pdl = _resolve_pdl(device, caps.use_pdl)
+    resolved_pdl = resolve_sm120_consumer_pdl(device, caps.use_pdl, default=True)
     query = FusedGatedRmsNormNvfp4Query(
         max_m=caps.max_m,
         num_heads=nh,
@@ -364,6 +359,6 @@ def run_fused_gated_rmsnorm(
         global_scale_out,
         normed_out,
         live_rows,
-        float(eps),
-        float(weight_offset),
+        _coerce_float_arg("eps", eps),
+        _coerce_float_arg("weight_offset", weight_offset),
     )

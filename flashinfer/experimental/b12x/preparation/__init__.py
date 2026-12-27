@@ -79,6 +79,7 @@ from .types import (
     plan_memory_requirements,
     plan_variants,
     require_prepared,
+    validate_fake_plan_handle,
 )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -176,5 +177,6 @@ __all__ = [
     "scratch_buffer_spec",
     "scratch_tensor",
     "unregister_worker_initializer",
+    "validate_fake_plan_handle",
     "worker_initializers",
 ]

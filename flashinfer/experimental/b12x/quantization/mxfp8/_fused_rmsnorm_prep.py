@@ -6,21 +6,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 
 import torch
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.pdl import parse_pdl_env, sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import resolve_sm120_consumer_pdl
 from b12x.preparation import (
     FrozenMapping,
     MemoryRequirements,
     Plan,
     make_fixed_contract,
 )
-from b12x.preparation.types import plan_from_handle, require_prepared
+from b12x.preparation.types import (
+    plan_from_handle,
+    require_prepared,
+    validate_fake_plan_handle,
+)
 
 from ._fused_rmsnorm_mxfp8 import (
     FUSED_RMSNORM_MXFP8_K_ALIGN,
@@ -37,24 +40,14 @@ _ACT_DTYPES = ("bfloat16", "float16")
 _WEIGHT_DTYPES = ("bfloat16", "float16", "float32")
 
 
-def _resolve_pdl(device: torch.device, use_pdl: bool | None) -> bool:
-    if use_pdl is not None:
-        if not isinstance(use_pdl, bool):
-            raise TypeError(
-                f"use_pdl must be a bool or None, got {type(use_pdl).__name__}"
-            )
-        return use_pdl
-    if torch.cuda.is_available() and device.type == "cuda":
-        return sm120_consumer_pdl_enabled(
-            device, env_var="B12X_FUSED_RMSNORM_MXFP8_PDL", default=True
-        )
-    specific = parse_pdl_env(os.environ.get("B12X_FUSED_RMSNORM_MXFP8_PDL"))
-    if specific is not None:
-        return specific
-    global_override = parse_pdl_env(os.environ.get("B12X_SM120_CONSUMER_PDL"))
-    if global_override is not None:
-        return global_override
-    return True
+def _coerce_float_arg(name: str, value: float) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a real number, not bool")
+    if isinstance(value, torch.SymFloat):
+        return value
+    if isinstance(value, torch.SymInt):
+        return torch.sym_float(value)
+    return float(value)
 
 
 def _validate_fused_rmsnorm_params(
@@ -262,17 +255,11 @@ def _fused_rmsnorm_mxfp8_fake(
     min_amax: float,
     runtime_m: int | None,
 ) -> None:
-    if isinstance(plan_handle, int):
-        plan = plan_from_handle(plan_handle)
-        if (
-            not isinstance(plan, Plan)
-            or plan.component_id != FUSED_RMSNORM_MXFP8_COMPONENT
-        ):
-            raise ValueError(
-                "fused_rmsnorm_mxfp8 requires a quantization.mxfp8_fused_rmsnorm Plan"
-            )
-        if plan._prepared is not None and plan._prepared.closed:
-            raise RuntimeError("fused_rmsnorm_mxfp8 plan has been closed")
+    validate_fake_plan_handle(
+        plan_handle,
+        FUSED_RMSNORM_MXFP8_COMPONENT,
+        op_name="fused_rmsnorm_mxfp8",
+    )
 
 
 def plan_fused_rmsnorm(
@@ -295,7 +282,12 @@ def plan_fused_rmsnorm(
     device = torch.device(caps.device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    resolved_pdl = _resolve_pdl(device, caps.use_pdl)
+    resolved_pdl = resolve_sm120_consumer_pdl(
+        device,
+        caps.use_pdl,
+        env_var="B12X_FUSED_RMSNORM_MXFP8_PDL",
+        default=True,
+    )
     query = FusedRmsNormMxfp8Query(
         k=k,
         act_dtype=act_dtype,
@@ -367,8 +359,8 @@ def run_fused_rmsnorm(
         residual_out,
         normed_out,
         scale_rows_out,
-        float(eps),
-        float(weight_offset),
-        float(min_amax),
+        _coerce_float_arg("eps", eps),
+        _coerce_float_arg("weight_offset", weight_offset),
+        _coerce_float_arg("min_amax", min_amax),
         runtime_m,
     )

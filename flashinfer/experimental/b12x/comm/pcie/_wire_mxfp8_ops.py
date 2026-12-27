@@ -7,7 +7,22 @@ from __future__ import annotations
 
 import torch
 
-from b12x.preparation.types import Plan, plan_from_handle, require_prepared
+from b12x.preparation.types import (
+    Plan,
+    plan_from_handle,
+    require_prepared,
+    validate_fake_plan_handle,
+)
+
+
+def _coerce_float_arg(name: str, value: float) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a real number, not bool")
+    if isinstance(value, torch.SymFloat):
+        return value
+    if isinstance(value, torch.SymInt):
+        return torch.sym_float(value)
+    return float(value)
 
 
 @torch.library.custom_op(
@@ -57,12 +72,29 @@ def _pcie_wire_mxfp8_rsag_fake(
     residual_out: torch.Tensor | None,
     eps: float,
 ) -> None:
-    if isinstance(plan_handle, int):
-        plan = plan_from_handle(plan_handle)
-        if not isinstance(plan, Plan) or plan.component_id != "comm.pcie":
-            raise ValueError("pcie_wire_mxfp8_rsag requires a comm.pcie Plan")
-        if plan._prepared is not None and plan._prepared.closed:
-            raise RuntimeError("pcie_wire_mxfp8_rsag plan has been closed")
+    plan = validate_fake_plan_handle(
+        plan_handle, "comm.pcie", op_name="pcie_wire_mxfp8_rsag"
+    )
+    if plan is not None:
+        surface = getattr(plan.query, "surface", None)
+        if surface != "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+            raise ValueError(
+                f"pcie_wire_mxfp8_rsag requires a WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag Plan, "
+                f"got {surface!r}"
+            )
+        call = plan.query.call
+        if bool(call["write_scale_rows"]):
+            if out_scale_rows is None:
+                raise ValueError("prepared plan requires preallocated out_scale_rows")
+        elif out_scale_rows is not None:
+            raise ValueError(
+                "out_scale_rows must be None when write_scale_rows is False"
+            )
+        if bool(call["write_scale_mma"]):
+            if out_scale_mma is None:
+                raise ValueError("prepared plan requires preallocated out_scale_mma")
+        elif out_scale_mma is not None:
+            raise ValueError("out_scale_mma must be None when write_scale_mma is False")
 
 
 def run_wire_mxfp8_rsag(
@@ -87,5 +119,5 @@ def run_wire_mxfp8_rsag(
         out_scale_mma,
         residual,
         residual_out,
-        float(eps),
+        _coerce_float_arg("eps", eps),
     )

@@ -1,8 +1,9 @@
 """Single-launch SM120 CuTe-DSL Fused QK(V)-RMSNorm + RoPE + FP8/BF16 Paged KV Write.
 
-This experimental, inference-only module targets SM12x and is not registered
-in ``b12x._OPS``. Opt in by calling ``launch_fused_rope_fp8_kv_write`` directly.
-Clear its caches with ``clear_fused_rope_fp8_kv_write_cache()`` or evict
+This experimental, inference-only module targets SM12x and is exported via
+``b12x.attention.fused_rope_fp8_kv`` (registered in ``b12x._OPS``). Callers
+can use either the prepared ``plan``/``run`` API or ``launch_fused_rope_fp8_kv_write``
+directly. Clear its caches with ``clear_fused_rope_fp8_kv_write_cache()`` or evict
 unretained programs across b12x with ``program_cache.evict_unretained(keep=())``.
 
 ``fp64_norm: bool = False`` selects FP32 RMSNorm by default. Set it to True

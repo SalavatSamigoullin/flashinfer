@@ -922,10 +922,50 @@ def prepared_call(state, **actual):
         residual = actual.get("residual")
         eps = float(actual.get("eps", 1e-6))
         rows = int(inp.shape[0])
+        if int(query.call["rows"]) != rows:
+            raise ValueError(
+                f"runtime rows ({rows}) differs from prepared rows ({query.call['rows']})"
+            )
         shard_rows = rows // int(runtime.world_size)
         groups_k = int(runtime.row_elems) // 32
-        write_scale_rows = bool(query.call["write_scale_rows"])
-        write_scale_mma = bool(query.call["write_scale_mma"])
+        write_scale_rows = bool(
+            actual.get("write_scale_rows", query.call["write_scale_rows"])
+        )
+        write_scale_mma = bool(
+            actual.get("write_scale_mma", query.call["write_scale_mma"])
+        )
+        zero_centered = bool(actual.get("zero_centered", query.call["zero_centered"]))
+        release_dependents = bool(
+            actual.get("release_dependents", query.call["release_dependents"])
+        )
+        grid_x_arg = actual.get("grid_x")
+        blocks = runtime._resolve_blocks(
+            shard_rows,
+            grid_x=int(query.call["blocks"]) if grid_x_arg is None else grid_x_arg,
+        )
+        residual_out = actual.get("residual_out")
+        write_residual_out = (
+            bool(query.call["write_residual_out"]) if residual_out is None else True
+        )
+        runtime._validate_prepared_state(
+            state,
+            rows=rows,
+            has_residual=residual is not None,
+            write_residual_out=write_residual_out,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=zero_centered,
+            release_dependents=release_dependents,
+            blocks=blocks,
+        )
+        out_scale_rows = actual.get("out_scale_rows")
+        if not write_scale_rows and out_scale_rows is not None:
+            raise ValueError(
+                "out_scale_rows must be None when write_scale_rows is False"
+            )
+        out_scale_mma = actual.get("out_scale_mma")
+        if not write_scale_mma and out_scale_mma is not None:
+            raise ValueError("out_scale_mma must be None when write_scale_mma is False")
         out_values = actual.get("out_values")
         if out_values is None:
             out_values = torch.empty(
@@ -933,36 +973,22 @@ def prepared_call(state, **actual):
                 dtype=torch.float8_e4m3fn,
                 device=runtime.device,
             )
-        out_scale_rows = actual.get("out_scale_rows")
         if write_scale_rows and out_scale_rows is None:
             out_scale_rows = torch.empty(
                 (rows, groups_k), dtype=torch.uint8, device=runtime.device
             )
-        out_scale_mma = actual.get("out_scale_mma")
         if write_scale_mma and out_scale_mma is None:
             out_scale_mma = torch.empty(
                 (scale_mma_num_bytes(rows, int(runtime.row_elems)),),
                 dtype=torch.uint8,
                 device=runtime.device,
             )
-        residual_out = actual.get("residual_out")
-        if bool(query.call["write_residual_out"]) and residual_out is None:
+        if write_residual_out and residual_out is None:
             residual_out = torch.empty(
                 (shard_rows, int(runtime.row_elems)),
                 dtype=torch.bfloat16,
                 device=runtime.device,
             )
-        runtime._validate_prepared_state(
-            state,
-            rows=rows,
-            has_residual=residual is not None,
-            write_residual_out=residual_out is not None,
-            write_scale_rows=write_scale_rows,
-            write_scale_mma=write_scale_mma,
-            zero_centered=bool(query.call["zero_centered"]),
-            release_dependents=bool(query.call["release_dependents"]),
-            blocks=int(query.call["blocks"]),
-        )
         return PreparedCall(
             run=lambda: runtime._run_prepared(
                 state,

@@ -138,48 +138,68 @@ def test_fusion_trio_and_wire_mxfp8_registry_and_pdl_cpu(monkeypatch) -> None:
     assert pcie.SUPPORTS_WIRE_MXFP8_RSAG is True
     assert callable(pcie.run_wire_mxfp8_rsag)
 
-    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    def _plan_pdl_triple() -> tuple[bool, bool, bool]:
+        p_rms = mxfp8.plan_fused_rmsnorm(
+            mxfp8.FusedRmsNormCaps(device="cuda:0", k=2048)
+        )
+        p_gated = nvfp4.plan_fused_gated_rmsnorm(
+            nvfp4.FusedGatedRmsNormCaps(
+                device="cuda:0", max_m=128, num_heads=16, head_dim=128
+            )
+        )
+        p_rope = fused_rope_fp8_kv.plan(
+            fused_rope_fp8_kv.Caps(
+                device="cuda:0",
+                max_tokens=128,
+                num_q_heads=16,
+                num_kv_heads=4,
+                head_dim_k=128,
+            )
+        )
+        return p_rms.query.use_pdl, p_gated.query.use_pdl, p_rope.query.use_pdl
+
+    # Simulated SM120 CUDA host: default ON, honors global and per-op overrides.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.delenv("B12X_FUSED_RMSNORM_MXFP8_PDL", raising=False)
-    p_rms_off = mxfp8.plan_fused_rmsnorm(
-        mxfp8.FusedRmsNormCaps(device="cuda:0", k=2048)
-    )
-    p_gated_off = nvfp4.plan_fused_gated_rmsnorm(
-        nvfp4.FusedGatedRmsNormCaps(
-            device="cuda:0", max_m=128, num_heads=16, head_dim=128
-        )
-    )
-    p_rope_off = fused_rope_fp8_kv.plan(
-        fused_rope_fp8_kv.Caps(
-            device="cuda:0",
-            max_tokens=128,
-            num_q_heads=16,
-            num_kv_heads=4,
-            head_dim_k=128,
-        )
-    )
-    assert p_rms_off.query.use_pdl is False
-    assert p_gated_off.query.use_pdl is False
-    assert p_rope_off.query.use_pdl is False
+    assert _plan_pdl_triple() == (True, True, True)
+
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert _plan_pdl_triple() == (False, False, False)
 
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
-    p_rms_on = mxfp8.plan_fused_rmsnorm(mxfp8.FusedRmsNormCaps(device="cuda:0", k=2048))
-    p_gated_on = nvfp4.plan_fused_gated_rmsnorm(
-        nvfp4.FusedGatedRmsNormCaps(
-            device="cuda:0", max_m=128, num_heads=16, head_dim=128
-        )
+    assert _plan_pdl_triple() == (True, True, True)
+
+    monkeypatch.setenv("B12X_FUSED_RMSNORM_MXFP8_PDL", "0")
+    assert _plan_pdl_triple() == (False, True, True)
+    monkeypatch.delenv("B12X_FUSED_RMSNORM_MXFP8_PDL", raising=False)
+
+    # Simulated non-SM12x CUDA host (e.g., SM90): consumer PDL stays disabled.
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 90)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert _plan_pdl_triple() == (False, False, False)
+
+    # CPU-only host (CUDA unavailable): falls back to env / default=True.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    assert _plan_pdl_triple() == (True, True, True)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert _plan_pdl_triple() == (False, False, False)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    assert _plan_pdl_triple() == (True, True, True)
+
+    # Direct compile_fused_rmsnorm_mxfp8 aligns with plan_fused_rmsnorm (default=True on SM120).
+    from b12x.quantization.mxfp8 import _fused_rmsnorm_mxfp8 as rms_mod
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.delenv("B12X_FUSED_RMSNORM_MXFP8_PDL", raising=False)
+    monkeypatch.setattr(
+        rms_mod, "_compile_fused_rmsnorm_mxfp8_cached", lambda *a: object()
     )
-    p_rope_on = fused_rope_fp8_kv.plan(
-        fused_rope_fp8_kv.Caps(
-            device="cuda:0",
-            max_tokens=128,
-            num_q_heads=16,
-            num_kv_heads=4,
-            head_dim_k=128,
-        )
-    )
-    assert p_rms_on.query.use_pdl is True
-    assert p_gated_on.query.use_pdl is True
-    assert p_rope_on.query.use_pdl is True
+    direct_prepared = rms_mod.compile_fused_rmsnorm_mxfp8(0, 2048)
+    assert direct_prepared.use_pdl is True
 
     # Fake-op registration checks for all four custom ops (no GPU required).
     assert hasattr(torch.ops.b12x, "fused_rmsnorm_mxfp8")
@@ -187,10 +207,334 @@ def test_fusion_trio_and_wire_mxfp8_registry_and_pdl_cpu(monkeypatch) -> None:
     assert hasattr(torch.ops.b12x, "fused_rope_fp8_kv_write")
     assert hasattr(torch.ops.b12x, "pcie_wire_mxfp8_rsag")
 
+    # validate_fake_plan_handle contract: rejects bool, skips symbolic handles,
+    # validates component ownership and liveness.
+    from b12x.preparation.types import _Prepared, validate_fake_plan_handle
+
+    p_rms = mxfp8.plan_fused_rmsnorm(mxfp8.FusedRmsNormCaps(device="cuda:0", k=2048))
+    assert (
+        validate_fake_plan_handle(
+            p_rms.handle,
+            "quantization.mxfp8_fused_rmsnorm",
+            op_name="fused_rmsnorm_mxfp8",
+        )
+        is p_rms
+    )
+    with pytest.raises(TypeError, match="not bool"):
+        validate_fake_plan_handle(
+            True,
+            "quantization.mxfp8_fused_rmsnorm",
+            op_name="fused_rmsnorm_mxfp8",
+        )
+    with pytest.raises(ValueError, match="requires a"):
+        validate_fake_plan_handle(
+            p_rms.handle,
+            "comm.pcie",
+            op_name="pcie_wire_mxfp8_rsag",
+        )
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    sym_handle = ShapeEnv().create_unbacked_symint()
+    assert (
+        validate_fake_plan_handle(
+            sym_handle,
+            "quantization.mxfp8_fused_rmsnorm",
+            op_name="fused_rmsnorm_mxfp8",
+        )
+        is None
+    )
+    closed_payload = _Prepared(
+        state=object(),
+        selection=None,
+        programs=frozenset(),
+        retained=(),
+        owners=(),
+        closers=(),
+        device=None,  # type: ignore[arg-type]
+        closed=True,
+    )
+    object.__setattr__(p_rms, "_prepared", closed_payload)
+    with pytest.raises(RuntimeError, match="closed"):
+        validate_fake_plan_handle(
+            p_rms.handle,
+            "quantization.mxfp8_fused_rmsnorm",
+            op_name="fused_rmsnorm_mxfp8",
+        )
+
+    # Bool rejection on float arguments across all four run wrappers.
+    dummy_t = torch.empty((1,), dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="not bool"):
+        mxfp8.run_fused_rmsnorm(
+            plan=p_rms,
+            x=dummy_t,
+            weight=dummy_t,
+            q_out=dummy_t,
+            scale_out=dummy_t,
+            eps=True,
+        )
+    with pytest.raises(TypeError, match="not bool"):
+        nvfp4.run_fused_gated_rmsnorm(
+            plan=p_rms,
+            hidden=dummy_t,
+            gate=dummy_t,
+            weight=dummy_t,
+            fp4_out=dummy_t,
+            scale_out=dummy_t,
+            weight_offset=False,
+        )
+    with pytest.raises(TypeError, match="not bool"):
+        pcie.run_wire_mxfp8_rsag(
+            p_rms,
+            dummy_t,
+            dummy_t,
+            out_values=dummy_t,
+            eps=True,
+        )
+
     # PCIeWireMxfp8RSAG CPU metadata query + owner_plan contract.
     from b12x.comm.pcie._tuning import SURFACES
 
     assert "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag" in SURFACES
+
+
+def test_wire_mxfp8_rsag_prepared_contracts_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PCIeWireMxfp8RSAG prepared scale requirements, plan grid_x inheritance,
+    and owner_prepared_call override validation without requiring a GPU."""
+    from contextlib import nullcontext
+
+    from b12x.comm import pcie
+    from b12x.comm.pcie import _owner_preparation as oprep
+    from b12x.comm.pcie import _wire_mxfp8_ops as wops
+    from b12x.comm.pcie import pcie_wire_mxfp8 as pwm
+
+    launch_calls: list[dict[str, object]] = []
+    fake_launcher = object()
+
+    monkeypatch.setattr(pwm, "_device_guard", lambda _dev: nullcontext())
+    monkeypatch.setattr(pwm, "_is_current_stream_capturing", lambda _dev: False)
+    monkeypatch.setattr(
+        pwm, "launch_wire_mxfp8_rsag", lambda **kw: launch_calls.append(kw)
+    )
+
+    rows, hidden = 8, 128
+    rt = object.__new__(pwm.PCIeWireMxfp8RSAG)
+    rt.rank = 0
+    rt.world_size = 2
+    rt.device = torch.device("cpu")
+    rt.max_rows = 16
+    rt.row_elems = hidden
+    rt.rs_wire = "bf16"
+    rt.pairwise = False
+    rt.threads = 256
+    rt.exchange_group = None
+    rt._grid_x = None
+    rt._layout = pwm._make_layout(16, hidden, 2, rs_wire="bf16")
+    rt._closed = False
+    rt._capture_context_depth = 0
+    rt._capture_stream = None
+    rt._signal_ptrs = (1000,) * 8
+    rt._staging_ptrs = (2000,) * 8
+    rt._owned_buffers = []
+    rt._ipc = None
+    rt._ipc_imports_closed = True
+    rt._ipc_exports_freed = True
+    rt._closed_ipc_import_indices = set()
+    rt._coordinated_close_complete = True
+    try:
+        inp = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+        norm_w = torch.ones((hidden,), dtype=torch.bfloat16)
+        out_v = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn)
+        out_sr = torch.empty((rows, hidden // 32), dtype=torch.uint8)
+        out_sm = torch.empty(
+            (pwm.scale_mma_num_bytes(rows, hidden),), dtype=torch.uint8
+        )
+
+        # Plan with explicit grid_x=2 on a runtime whose default grid_x is None
+        # (shard_rows=4 would otherwise resolve to 4 blocks).
+        plan_both = rt.plan(
+            inp,
+            norm_w,
+            out_values=out_v,
+            out_scale_rows=out_sr,
+            out_scale_mma=out_sm,
+            write_scale_rows=True,
+            write_scale_mma=True,
+            grid_x=2,
+        )
+        assert int(plan_both.query.call["blocks"]) == 2
+        state_both = oprep._OwnerState(plan_both.query, rt, fake_launcher)
+
+        plan_rows_only = rt.plan(
+            inp,
+            norm_w,
+            out_values=out_v,
+            out_scale_rows=out_sr,
+            write_scale_rows=True,
+            write_scale_mma=False,
+            grid_x=2,
+        )
+        state_rows_only = oprep._OwnerState(plan_rows_only.query, rt, fake_launcher)
+
+        plan_states = {
+            plan_both: state_both,
+            plan_rows_only: state_rows_only,
+        }
+
+        def _fake_require_prepared(plan_obj, component_id, device=None):
+            del device
+            assert component_id == "comm.pcie"
+            return plan_states[plan_obj]
+
+        monkeypatch.setattr(pwm, "require_prepared", _fake_require_prepared)
+        monkeypatch.setattr(wops, "require_prepared", _fake_require_prepared)
+
+        # 1. Blocker regression: run_wire_mxfp8_rsag must reject omitted scales
+        # rather than silently allocating and discarding them.
+        with pytest.raises(ValueError, match="preallocated out_scale_rows"):
+            pcie.run_wire_mxfp8_rsag(
+                plan_both,
+                inp,
+                norm_w,
+                out_values=out_v,
+                out_scale_rows=None,
+                out_scale_mma=out_sm,
+            )
+        with pytest.raises(ValueError, match="preallocated out_scale_mma"):
+            pcie.run_wire_mxfp8_rsag(
+                plan_both,
+                inp,
+                norm_w,
+                out_values=out_v,
+                out_scale_rows=out_sr,
+                out_scale_mma=None,
+            )
+        with pytest.raises(ValueError, match="write_scale_mma is False"):
+            pcie.run_wire_mxfp8_rsag(
+                plan_rows_only,
+                inp,
+                norm_w,
+                out_values=out_v,
+                out_scale_rows=out_sr,
+                out_scale_mma=out_sm,
+            )
+        assert launch_calls == []
+
+        # Fake handler catches the same missing/unexpected scale contracts during tracing.
+        with pytest.raises(ValueError, match="preallocated out_scale_rows"):
+            wops._pcie_wire_mxfp8_rsag_fake(
+                plan_both.handle, inp, norm_w, out_v, None, out_sm, None, None, 1e-6
+            )
+        with pytest.raises(ValueError, match="preallocated out_scale_mma"):
+            wops._pcie_wire_mxfp8_rsag_fake(
+                plan_both.handle, inp, norm_w, out_v, out_sr, None, None, None, 1e-6
+            )
+        with pytest.raises(ValueError, match="write_scale_mma is False"):
+            wops._pcie_wire_mxfp8_rsag_fake(
+                plan_rows_only.handle,
+                inp,
+                norm_w,
+                out_v,
+                out_sr,
+                out_sm,
+                None,
+                None,
+                1e-6,
+            )
+        # Valid fake call succeeds.
+        wops._pcie_wire_mxfp8_rsag_fake(
+            plan_both.handle, inp, norm_w, out_v, out_sr, out_sm, None, None, 1e-6
+        )
+
+        # Valid run_wire_mxfp8_rsag invokes launch with the prepared launcher & blocks=2.
+        pcie.run_wire_mxfp8_rsag(
+            plan_both,
+            inp,
+            norm_w,
+            out_values=out_v,
+            out_scale_rows=out_sr,
+            out_scale_mma=out_sm,
+        )
+        assert len(launch_calls) == 1
+        assert launch_calls[-1]["grid_x"] == 2
+        assert launch_calls[-1]["launcher"] is fake_launcher
+
+        # 2. Should-fix regression: rs_rmsnorm_mxfp8_ag(..., plan=plan) inherits
+        # prepared blocks when grid_x=None instead of mismatching live SM capacity.
+        rt.rs_rmsnorm_mxfp8_ag(
+            inp,
+            norm_w,
+            out_values=out_v,
+            out_scale_rows=out_sr,
+            out_scale_mma=out_sm,
+            plan=plan_both,
+        )
+        assert len(launch_calls) == 2
+        assert launch_calls[-1]["grid_x"] == 2
+        assert launch_calls[-1]["launcher"] is fake_launcher
+
+        # Explicit conflicting grid_x with plan= still raises ValueError.
+        with pytest.raises(ValueError, match="differs from prepared blocks"):
+            rt.rs_rmsnorm_mxfp8_ag(
+                inp,
+                norm_w,
+                out_values=out_v,
+                out_scale_rows=out_sr,
+                out_scale_mma=out_sm,
+                grid_x=4,
+                plan=plan_both,
+            )
+
+        # Passing both plan and launcher is rejected.
+        with pytest.raises(ValueError, match="cannot pass both plan and launcher"):
+            rt.rs_rmsnorm_mxfp8_ag(
+                inp,
+                norm_w,
+                out_values=out_v,
+                out_scale_rows=out_sr,
+                out_scale_mma=out_sm,
+                plan=plan_both,
+                launcher=fake_launcher,
+            )
+
+        # 3. owner_prepared_call validates conflicting actual overrides.
+        with pytest.raises(ValueError, match="prepared zero_centered"):
+            pcie.owner_prepared_call(
+                state_both,
+                inp=inp,
+                norm_weight=norm_w,
+                zero_centered=True,
+            )
+        with pytest.raises(ValueError, match="prepared release_dependents"):
+            pcie.owner_prepared_call(
+                state_both,
+                inp=inp,
+                norm_weight=norm_w,
+                release_dependents=True,
+            )
+        with pytest.raises(ValueError, match="prepared write_scale_mma"):
+            pcie.owner_prepared_call(
+                state_both,
+                inp=inp,
+                norm_weight=norm_w,
+                write_scale_mma=False,
+            )
+        with pytest.raises(ValueError, match="differs from prepared blocks"):
+            pcie.owner_prepared_call(
+                state_both,
+                inp=inp,
+                norm_weight=norm_w,
+                grid_x=4,
+            )
+        pcall = pcie.owner_prepared_call(state_both, inp=inp, norm_weight=norm_w)
+        pcall.run()
+        assert len(launch_calls) == 3
+        assert launch_calls[-1]["grid_x"] == 2
+        assert launch_calls[-1]["launcher"] is fake_launcher
+    finally:
+        rt._coordinated_close_complete = True
+        rt.close()
 
 
 def test_sm120_fusion_trio_prepared_compile_and_parity_gpu() -> None:

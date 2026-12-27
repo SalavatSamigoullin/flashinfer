@@ -6,14 +6,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 
 import torch
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.pdl import parse_pdl_env, sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import resolve_sm120_consumer_pdl
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from .._fused_rope_fp8_kv_write import (
@@ -22,17 +21,6 @@ from .._fused_rope_fp8_kv_write import (
     launch_fused_rope_fp8_kv_write,
 )
 from ._tuning import FusedRopeFp8KvQuery, TUNING
-
-
-def _resolve_pdl(device: torch.device, use_pdl: bool | None) -> bool:
-    if use_pdl is not None:
-        return _validate_bool_param("use_pdl", use_pdl)
-    if torch.cuda.is_available() and device.type == "cuda":
-        return sm120_consumer_pdl_enabled(device, default=True)
-    global_override = parse_pdl_env(os.environ.get("B12X_SM120_CONSUMER_PDL"))
-    if global_override is not None:
-        return global_override
-    return True
 
 
 @program_cache(scope="preparation")
@@ -148,7 +136,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         _validate_bool_param("positions_i64", caps.positions_i64) if rd > 0 else False
     )
     eff_rstyle = str(caps.rope_style) if rd > 0 else "neox"
-    resolved_pdl = _resolve_pdl(device, caps.use_pdl)
+    resolved_pdl = resolve_sm120_consumer_pdl(device, caps.use_pdl, default=True)
 
     query = FusedRopeFp8KvQuery(
         max_tokens=caps.max_tokens,
