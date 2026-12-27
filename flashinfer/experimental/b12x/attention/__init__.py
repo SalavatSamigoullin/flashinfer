@@ -33,6 +33,7 @@ _OP_MODULES = (
     "paged_kv_write",
     "paged_nvfp4",
     "isocast",
+    "fused_rope_fp8_kv",
     "fused_rope_nvfp4_kv",
     "dense_mla",
     "sparse_mla",

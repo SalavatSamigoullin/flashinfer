@@ -1264,6 +1264,11 @@ class PreparedFusedRmsNormMxfp8:
         )
 
 
+def clear_fused_rmsnorm_mxfp8_cache() -> None:
+    """Clear the process-local compiled kernel cache for FusedRmsNormMxfp8Kernel."""
+    _compile_fused_rmsnorm_mxfp8_cached.cache_clear()
+
+
 def compile_fused_rmsnorm_mxfp8(
     ordinal: int,
     k: int,
@@ -1607,6 +1612,7 @@ __all__ = [
     "FusedRmsNormMxfp8Outputs",
     "PreparedFusedRmsNormMxfp8",
     "allocate_fused_rmsnorm_mxfp8_outputs",
+    "clear_fused_rmsnorm_mxfp8_cache",
     "compile_fused_rmsnorm_mxfp8",
     "fused_rmsnorm_mxfp8",
     "is_supported",
