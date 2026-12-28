@@ -1,3 +1,5 @@
+> **The branch `qlab` of this fork** is the branch `main` of the project at `9d3763e9` with four open pull requests of it merged, #539, #603, #671 and #745, the branch `dsv41-gb10`: they speed up DeepSeek V4.1 Flash on DGX Spark. A home lab builds its image of the exporter from it. Everything else is the work of [local-inference-lab/flashinfer](https://github.com/local-inference-lab/flashinfer).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://github.com/flashinfer-ai/web-data/blob/main/logo/FlashInfer-black-background.png?raw=true">
